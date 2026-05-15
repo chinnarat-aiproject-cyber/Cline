@@ -36,17 +36,34 @@ export function getEditorSizeError(input: EditFileInput): string | null {
 /**
  * Create a timeout-wrapped promise
  */
+export class TimeoutError extends Error {
+	readonly isTimeout = true;
+}
+
 export function withTimeout<T>(
 	promise: Promise<T>,
 	ms: number,
 	message: string,
 ): Promise<T> {
-	return Promise.race([
-		promise,
-		new Promise<never>((_, reject) => {
-			setTimeout(() => reject(new Error(message)), ms);
-		}),
-	]);
+	return new Promise<T>((resolve, reject) => {
+		let settled = false;
+		const timeout = setTimeout(() => {
+			settle(() => reject(new TimeoutError(message)));
+		}, ms);
+		const settle = (callback: () => void) => {
+			if (settled) {
+				return;
+			}
+			settled = true;
+			clearTimeout(timeout);
+			callback();
+		};
+
+		promise.then(
+			(value) => settle(() => resolve(value)),
+			(error: unknown) => settle(() => reject(error)),
+		);
+	});
 }
 
 export function normalizeReadFileRequests(input: unknown): ReadFileRequest[] {
@@ -110,22 +127,47 @@ export function normalizeRunCommandsInput(
 ): Array<string | StructuredCommandInput> {
 	const validate = validateWithZod(StructuredCommandsInputUnionSchema, input);
 
+	return normalizeValidatedRunCommandsInput(validate);
+}
+
+function normalizeStructuredCommandInput(
+	command: StructuredCommandInput,
+): StructuredCommandInput {
+	return command.args === undefined
+		? { command: command.command }
+		: { command: command.command, args: command.args };
+}
+
+export function normalizeValidatedRunCommandsInput(
+	validate: ReturnType<typeof StructuredCommandsInputUnionSchema.parse>,
+): Array<string | StructuredCommandInput> {
 	if (typeof validate === "string") {
 		return [validate];
 	}
 
 	if (Array.isArray(validate)) {
-		return validate;
+		return validate.map((command) =>
+			typeof command === "string"
+				? command
+				: normalizeStructuredCommandInput(command),
+		);
 	}
 
 	if ("commands" in validate) {
-		return Array.isArray(validate.commands)
+		const commands = Array.isArray(validate.commands)
 			? validate.commands
 			: [validate.commands];
+		return commands.map((command) =>
+			typeof command === "string"
+				? command
+				: normalizeStructuredCommandInput(command),
+		);
 	}
 
 	if ("command" in validate) {
-		return "args" in validate ? [validate] : [validate.command];
+		return "args" in validate
+			? [normalizeStructuredCommandInput(validate)]
+			: [validate.command];
 	}
 
 	if ("cmd" in validate) {
@@ -133,6 +175,23 @@ export function normalizeRunCommandsInput(
 	}
 
 	return [validate];
+}
+
+export function resolveRunCommandsTimeoutMs(
+	input: unknown,
+	defaultTimeoutMs: number,
+): number {
+	if (
+		typeof input === "object" &&
+		input !== null &&
+		!Array.isArray(input) &&
+		"timeout" in input
+	) {
+		const timeout = (input as { timeout?: number }).timeout;
+		return timeout ?? defaultTimeoutMs;
+	}
+
+	return defaultTimeoutMs;
 }
 
 export function formatRunCommandQuery(

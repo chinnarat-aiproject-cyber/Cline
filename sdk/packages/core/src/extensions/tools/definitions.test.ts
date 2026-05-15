@@ -1,11 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+	createBashTool,
+	createBuiltinTools,
 	createDefaultTools,
 	createReadFilesTool,
 	createSkillsTool,
 	createWindowsShellTool,
-} from "./definitions";
-import { INPUT_ARG_CHAR_LIMIT } from "./schemas";
+} from ".";
+import { withTimeout } from "./helpers";
+import {
+	INPUT_ARG_CHAR_LIMIT,
+	MAX_RUN_COMMANDS_TIMEOUT_MS,
+	RunCommandsInputSchema,
+	RunCommandsInputUnionSchema,
+	StructuredCommandsInputSchema,
+	StructuredCommandsInputUnionSchema,
+} from "./schemas";
 import type { SkillsExecutorWithMetadata } from "./types";
 
 function createMockSkillsExecutor(
@@ -409,6 +419,149 @@ describe("default apply_patch tool", () => {
 });
 
 describe("default run_commands tool", () => {
+	it("clears wrapper timers after fast commands resolve", async () => {
+		vi.useFakeTimers();
+		try {
+			await withTimeout(Promise.resolve("ok"), MAX_RUN_COMMANDS_TIMEOUT_MS, "slow");
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("uses executorOptions bash timeout as the built-in tool wrapper default", async () => {
+		const execute = vi.fn(async () => "ran");
+		const tools = createBuiltinTools({
+			enableReadFiles: false,
+			enableSearch: false,
+			enableBash: true,
+			enableWebFetch: false,
+			enableEditor: false,
+			enableSkills: false,
+			enableAskQuestion: false,
+			executorOptions: {
+				bash: { timeoutMs: 60000 },
+			},
+			executors: {
+				bash: execute,
+			},
+		});
+		const tool = tools.find((candidate) => candidate.name === "run_commands");
+		expect(tool).toBeDefined();
+		if (!tool) {
+			throw new Error("Expected run_commands tool.");
+		}
+
+		await tool.execute({ commands: ["echo hi"] } as never, {
+			agentId: "agent-1",
+			conversationId: "conv-1",
+			iteration: 1,
+		});
+
+		expect(execute).toHaveBeenCalledWith(
+			"echo hi",
+			process.cwd(),
+			expect.objectContaining({ agentId: "agent-1" }),
+			60000,
+		);
+	});
+
+	it("accepts top-level timeout in object schema payloads", () => {
+		expect(
+			RunCommandsInputSchema.parse({
+				commands: ["echo hi"],
+				timeout: 120000,
+			}),
+		).toEqual({ commands: ["echo hi"], timeout: 120000 });
+
+		expect(
+			StructuredCommandsInputSchema.parse({
+				commands: ["echo hi"],
+				timeout: 120000,
+			}),
+		).toEqual({ commands: ["echo hi"], timeout: 120000 });
+	});
+
+	it("preserves legacy run_commands payload forms while allowing timeout on object variants", () => {
+		expect(RunCommandsInputUnionSchema.parse({ commands: ["echo hi"] })).toEqual({
+			commands: ["echo hi"],
+		});
+		expect(RunCommandsInputUnionSchema.parse({ commands: "echo hi" })).toEqual({
+			commands: "echo hi",
+		});
+		expect(RunCommandsInputUnionSchema.parse({ command: "echo hi" })).toEqual({
+			command: "echo hi",
+		});
+		expect(RunCommandsInputUnionSchema.parse({ cmd: "echo hi" })).toEqual({
+			cmd: "echo hi",
+		});
+		expect(RunCommandsInputUnionSchema.parse(["echo hi"])).toEqual(["echo hi"]);
+		expect(RunCommandsInputUnionSchema.parse("echo hi")).toBe("echo hi");
+		expect(
+			RunCommandsInputUnionSchema.parse({
+				commands: ["echo hi"],
+				timeout: 120000,
+			}),
+		).toEqual({ commands: ["echo hi"], timeout: 120000 });
+	});
+
+	it("rejects invalid timeout values with useful validation errors", () => {
+		expect(() =>
+			RunCommandsInputUnionSchema.parse({ commands: ["echo hi"], timeout: 0 }),
+		).toThrow(/>0|positive/i);
+		expect(() =>
+			RunCommandsInputUnionSchema.parse({ commands: ["echo hi"], timeout: -1 }),
+		).toThrow(/>0|positive/i);
+		expect(() =>
+			RunCommandsInputUnionSchema.parse({ commands: ["echo hi"], timeout: 12.5 }),
+		).toThrow(/integer|int/i);
+		expect(() =>
+			RunCommandsInputUnionSchema.parse({
+				commands: ["echo hi"],
+				timeout: "120000",
+			}),
+		).toThrow(/number/i);
+		expect(() =>
+			RunCommandsInputUnionSchema.parse({
+				commands: ["echo hi"],
+				timeout: MAX_RUN_COMMANDS_TIMEOUT_MS + 1,
+			}),
+		).toThrow(/less than or equal|too_big|2147483647/i);
+		expect(() =>
+			StructuredCommandsInputUnionSchema.parse({
+				command: "echo hi",
+				timeout: -1,
+			}),
+		).toThrow(/>0|positive/i);
+		expect(
+			StructuredCommandsInputUnionSchema.safeParse({
+				commands: [{ command: "echo", timeout: 120000 }],
+			}).success,
+		).toBe(false);
+		expect(
+			StructuredCommandsInputUnionSchema.safeParse([
+				{ command: "echo", timeout: 120000 },
+			]).success,
+		).toBe(false);
+		expect(
+			StructuredCommandsInputUnionSchema.safeParse({
+				commands: [{ command: "echo", args: ["hi"], cwd: "/tmp" }],
+			}).success,
+		).toBe(true);
+		expect(
+			StructuredCommandsInputUnionSchema.parse({
+				command: "echo",
+				args: ["hi"],
+				timeout: 120000,
+				cwd: "/tmp",
+			}),
+		).toEqual({
+			command: "echo",
+			args: ["hi"],
+			timeout: 120000,
+		});
+	});
+
 	it("accepts object input with commands as a single string", async () => {
 		const execute = vi.fn(async (command: string | { command: string }) =>
 			typeof command === "string" ? `ran:${command}` : `ran:${command.command}`,
@@ -437,6 +590,7 @@ describe("default run_commands tool", () => {
 				conversationId: "conv-1",
 				iteration: 1,
 			}),
+			30000,
 		);
 	});
 
@@ -463,12 +617,14 @@ describe("default run_commands tool", () => {
 			"pwd",
 			process.cwd(),
 			expect.objectContaining({ iteration: 1 }),
+			30000,
 		);
 		expect(execute).toHaveBeenNthCalledWith(
 			2,
 			"git status --short",
 			process.cwd(),
 			expect.objectContaining({ iteration: 2 }),
+			30000,
 		);
 	});
 
@@ -486,6 +642,7 @@ describe("default run_commands tool", () => {
 				commands: {
 					command: "node",
 					args: ["-e", "console.log('ok')"],
+					cwd: "/tmp",
 				},
 			} as never,
 			{
@@ -513,6 +670,7 @@ describe("default run_commands tool", () => {
 				conversationId: "conv-1",
 				iteration: 1,
 			}),
+			30000,
 		);
 	});
 
@@ -549,7 +707,90 @@ describe("default run_commands tool", () => {
 				conversationId: "conv-1",
 				iteration: 1,
 			}),
+			30000,
 		);
+	});
+
+	it("uses configured timeout by default and lets per-call timeout override it", async () => {
+		const execute = vi.fn(async (command: string | { command: string }) =>
+			typeof command === "string" ? `ran:${command}` : `ran:${command.command}`,
+		);
+		const tool = createWindowsShellTool(execute, { bashTimeoutMs: 45000 });
+
+		await tool.execute({ commands: ["echo default"] }, {
+			agentId: "agent-1",
+			conversationId: "conv-1",
+			iteration: 1,
+		});
+		await tool.execute({ commands: ["echo override"], timeout: 120000 } as never, {
+			agentId: "agent-1",
+			conversationId: "conv-1",
+			iteration: 2,
+		});
+
+		expect(execute).toHaveBeenNthCalledWith(
+			1,
+			"echo default",
+			process.cwd(),
+			expect.objectContaining({ iteration: 1 }),
+			45000,
+		);
+		expect(execute).toHaveBeenNthCalledWith(
+			2,
+			"echo override",
+			process.cwd(),
+			expect.objectContaining({ iteration: 2 }),
+			120000,
+		);
+	});
+
+	it("validates Windows shell timeout before resolving the effective timeout", async () => {
+		const execute = vi.fn(async () => "ran");
+		const tool = createWindowsShellTool(execute);
+
+		await expect(
+			tool.execute({ commands: ["echo invalid"], timeout: 1.5 } as never, {
+				agentId: "agent-1",
+				conversationId: "conv-1",
+				iteration: 1,
+			}),
+		).rejects.toThrow(/invalid input/i);
+		expect(execute).not.toHaveBeenCalled();
+	});
+
+	it("reports the effective timeout when a command times out", async () => {
+		const execute = vi.fn(async () => {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			return "done";
+		});
+		const tool = createBashTool(execute, { bashTimeoutMs: 10 });
+
+		const result = await tool.execute(
+			{ commands: ["echo slow"], timeout: 5 } as never,
+			{
+				agentId: "agent-1",
+				conversationId: "conv-1",
+				iteration: 1,
+			},
+		);
+
+		expect(result).toEqual([
+			{
+				query: "echo slow",
+				result: "",
+				error:
+					"Command failed: Command timed out after 5ms (effective timeout for this run_commands call)",
+				success: false,
+			},
+		]);
+	});
+
+	it("sets the outer tool timeout high enough to avoid killing larger per-call overrides early", () => {
+		const tool = createWindowsShellTool(vi.fn(async () => "ok"), {
+			bashTimeoutMs: 30000,
+		});
+
+		expect(tool.timeoutMs).toBe(MAX_RUN_COMMANDS_TIMEOUT_MS);
 	});
 });
 

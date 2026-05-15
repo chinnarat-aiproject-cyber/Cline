@@ -17,7 +17,8 @@ import {
 	getEditorSizeError,
 	getReadFileRangeError,
 	normalizeReadFileRequests,
-	normalizeRunCommandsInput,
+	normalizeValidatedRunCommandsInput,
+	resolveRunCommandsTimeoutMs,
 	withTimeout,
 } from "./helpers";
 import {
@@ -42,6 +43,8 @@ import {
 	SkillsInputSchema,
 	type StructuredCommandInput,
 	StructuredCommandsInputSchema,
+	StructuredCommandsInputUnionSchema,
+	MAX_RUN_COMMANDS_TIMEOUT_MS,
 	type SubmitInput,
 	SubmitInputSchema,
 } from "./schemas";
@@ -203,7 +206,7 @@ export function createBashTool(
 	executor: BashExecutor,
 	config: Pick<DefaultToolsConfig, "cwd" | "bashTimeoutMs"> = {},
 ): AgentTool<RunCommandsInput, ToolOperationResult[]> {
-	const timeoutMs = config.bashTimeoutMs ?? 30000;
+	const defaultTimeoutMs = config.bashTimeoutMs ?? 30000;
 	const cwd = config.cwd ?? process.cwd();
 
 	return createTool<RunCommandsInput, ToolOperationResult[]>({
@@ -212,13 +215,15 @@ export function createBashTool(
 			"Run shell commands from the root of the workspace. " +
 			"Use for listing files, checking git status, running builds, executing tests, etc. " +
 			"Commands should be properly shell-escaped and targeted to avoid error or timeout. " +
+			"An optional top-level timeout may be provided in milliseconds, but it should normally be omitted in favor of the configured default and only raised for expected long-running installs/builds/tests or after a timeout. " +
 			"For long-running commands, run them in background and redirect output to a tmp file that you can read from later.",
 		inputSchema: zodToJsonSchema(RunCommandsInputSchema),
-		timeoutMs: timeoutMs * 2,
+		timeoutMs: MAX_RUN_COMMANDS_TIMEOUT_MS,
 		retryable: false, // Shell commands often have side effects
 		maxRetries: 0,
 		execute: async (input, context) => {
 			const validate = validateWithZod(RunCommandsInputUnionSchema, input);
+			const timeoutMs = resolveRunCommandsTimeoutMs(validate, defaultTimeoutMs);
 			let commands: string[];
 			if (typeof validate === "string") {
 				commands = [validate];
@@ -238,9 +243,9 @@ export function createBashTool(
 				commands.map(async (command: string): Promise<ToolOperationResult> => {
 					try {
 						const output = await withTimeout(
-							executor(command, cwd, context),
+							executor(command, cwd, context, timeoutMs),
 							timeoutMs,
-							`Command timed out after ${timeoutMs}ms`,
+							`Command timed out after ${timeoutMs}ms (effective timeout for this run_commands call)`,
 						);
 						return {
 							query: command,
@@ -271,29 +276,32 @@ export function createWindowsShellTool(
 	executor: BashExecutor,
 	config: Pick<DefaultToolsConfig, "cwd" | "bashTimeoutMs"> = {},
 ): AgentTool<StructuredCommandInput, ToolOperationResult[]> {
-	const timeoutMs = config.bashTimeoutMs ?? 30000;
+	const defaultTimeoutMs = config.bashTimeoutMs ?? 30000;
 	const cwd = config.cwd ?? process.cwd();
 
 	return createTool<StructuredCommandInput, ToolOperationResult[]>({
 		name: "run_commands",
 		description:
-			"Run shell commands from the root of the workspacein Windows environment. " +
+			"Run shell commands from the root of the workspace in a Windows environment. " +
 			"Use for listing files, checking git status, running builds, executing tests, etc. " +
-			"Prefer structured { command, args } entries for portability; plain string commands should be properly shell-escaped.",
+			"Prefer structured { command, args } entries for portability; plain string commands should be properly shell-escaped. " +
+			"An optional top-level timeout may be provided in milliseconds, but it should normally be omitted in favor of the configured default and only raised for expected long-running installs/builds/tests or after a timeout.",
 		inputSchema: zodToJsonSchema(StructuredCommandsInputSchema),
-		timeoutMs: timeoutMs * 2,
+		timeoutMs: MAX_RUN_COMMANDS_TIMEOUT_MS,
 		retryable: false, // Shell commands often have side effects
 		maxRetries: 0,
 		execute: async (input, context) => {
-			const commands = normalizeRunCommandsInput(input);
+			const validate = validateWithZod(StructuredCommandsInputUnionSchema, input);
+			const timeoutMs = resolveRunCommandsTimeoutMs(validate, defaultTimeoutMs);
+			const commands = normalizeValidatedRunCommandsInput(validate);
 
 			return Promise.all(
 				commands.map(async (command): Promise<ToolOperationResult> => {
 					try {
 						const output = await withTimeout(
-							executor(command, cwd, context),
+							executor(command, cwd, context, timeoutMs),
 							timeoutMs,
-							`Command timed out after ${timeoutMs}ms`,
+							`Command timed out after ${timeoutMs}ms (effective timeout for this run_commands call)`,
 						);
 						return {
 							query: formatRunCommandQuery(command),
