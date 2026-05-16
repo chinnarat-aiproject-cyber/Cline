@@ -101,9 +101,11 @@ function resolveCredentialProvider(
 
 	if (options.authentication === "profile" || options.hasProfile) {
 		const profile = readOptionalString(config.options?.profile);
+		const region = readOptionalString(config.options?.region);
 		return fromNodeProviderChain({
 			ignoreCache: true,
 			...(profile ? { profile } : {}),
+			...(region ? { clientConfig: { region } } : {}),
 		});
 	}
 
