@@ -7,7 +7,7 @@ import { ClineStorageMessage } from "@/shared/messages/content"
 import { fetch } from "@/shared/net"
 import { ApiHandler, CommonApiHandlerOptions } from "../"
 import { withRetry } from "../retry"
-import { convertToOpenAiMessages } from "../transform/openai-format"
+import { convertDeepSeekMessages, convertDeepseekToOpenAiMessages } from "../transform/deepseek-format"
 import { addReasoningContent } from "../transform/r1-format"
 import { ApiStream } from "../transform/stream"
 import { getOpenAIToolParams, ToolCallProcessor } from "../transform/tool-call-processor"
@@ -15,6 +15,7 @@ import { getOpenAIToolParams, ToolCallProcessor } from "../transform/tool-call-p
 interface DeepSeekHandlerOptions extends CommonApiHandlerOptions {
 	deepSeekApiKey?: string
 	apiModelId?: string
+	reasoningEffort?: string
 }
 
 export class DeepSeekHandler implements ApiHandler {
@@ -32,7 +33,7 @@ export class DeepSeekHandler implements ApiHandler {
 			}
 			try {
 				this.client = new OpenAI({
-					baseURL: "https://api.deepseek.com/v1",
+					baseURL: "https://api.deepseek.com",
 					apiKey: this.options.deepSeekApiKey,
 					defaultHeaders: buildExternalBasicHeaders(),
 					fetch, // Use configured fetch with proxy support
@@ -83,20 +84,34 @@ export class DeepSeekHandler implements ApiHandler {
 
 		const isDeepseekReasoner = model.id.includes("deepseek-reasoner")
 
-		const convertedMessages = convertToOpenAiMessages(messages)
+		const convertedMessages = convertDeepseekToOpenAiMessages(messages)
+		const isV4Model = model.id.startsWith("deepseek-v4")
+		const isThinkingEnabled = this.options.reasoningEffort && this.options.reasoningEffort !== "none"
+		const reasoningEffort = isThinkingEnabled
+			? (this.options.reasoningEffort as OpenAI.ChatCompletionReasoningEffort)
+			: undefined
+
 		const openAiMessages: OpenAI.Chat.ChatCompletionMessageParam[] = isDeepseekReasoner
 			? [{ role: "system", content: systemPrompt }, ...addReasoningContent(convertedMessages, messages)]
-			: [{ role: "system", content: systemPrompt }, ...convertedMessages]
-
+			: isV4Model && isThinkingEnabled
+				? convertDeepSeekMessages(messages, systemPrompt)
+				: [{ role: "system", content: systemPrompt }, ...convertedMessages]
 		const stream = await client.chat.completions.create({
 			model: model.id,
 			max_completion_tokens: model.info.maxTokens,
 			messages: openAiMessages,
 			stream: true,
 			stream_options: { include_usage: true },
-			// Only set temperature for non-reasoner models
-			...(model.id === "deepseek-reasoner" ? {} : { temperature: 0 }),
+			...(model.id === "deepseek-reasoner" || isV4Model ? {} : { temperature: 0 }),
 			...getOpenAIToolParams(tools),
+			...(isV4Model
+				? {
+						extra_body: {
+							thinking: { type: reasoningEffort && reasoningEffort !== "none" ? "enabled" : "disabled" },
+						},
+						...(reasoningEffort && reasoningEffort !== "none" ? { reasoning_effort: reasoningEffort } : {}),
+					}
+				: {}),
 		})
 
 		const toolCallProcessor = new ToolCallProcessor()
@@ -115,9 +130,12 @@ export class DeepSeekHandler implements ApiHandler {
 			}
 
 			if (delta && "reasoning_content" in delta && delta.reasoning_content) {
-				yield {
-					type: "reasoning",
-					reasoning: (delta.reasoning_content as string | undefined) || "",
+				const shouldYieldReasoning = this.options.reasoningEffort && this.options.reasoningEffort !== "none"
+				if (shouldYieldReasoning) {
+					yield {
+						type: "reasoning",
+						reasoning: (delta.reasoning_content as string | undefined) || "",
+					}
 				}
 			}
 
