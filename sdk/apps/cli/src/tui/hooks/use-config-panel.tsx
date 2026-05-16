@@ -1,4 +1,4 @@
-import { Llms } from "@cline/core";
+import { Llms, readGlobalSettings } from "@cline/core";
 import type { ChoiceContext } from "@opentui-ui/dialog";
 import type { DialogActions } from "@opentui-ui/dialog/react";
 import { useCallback, useMemo } from "react";
@@ -20,6 +20,7 @@ export function useConfigPanel(opts: {
 	toggleMode: () => void;
 	toggleAutoApprove: () => void;
 	setCompactionMode: (mode: CliCompactionMode) => void;
+	setRunCommandsTimeoutMs: (value: number) => void;
 	termHeight: number;
 	loadConfigData: () => Promise<InteractiveConfigData>;
 	onToggleConfigItem?: (
@@ -31,6 +32,9 @@ export function useConfigPanel(opts: {
 }) {
 	const emptyConfigData = useMemo(
 		() => ({
+			general: {
+				runCommandsTimeoutMs: readGlobalSettings().runCommandsTimeoutMs ?? 30000,
+			},
 			workflows: [] as InteractiveConfigItem[],
 			rules: [] as InteractiveConfigItem[],
 			skills: [] as InteractiveConfigItem[],
@@ -67,6 +71,7 @@ export function useConfigPanel(opts: {
 						onToggleMode={opts.toggleMode}
 						onToggleAutoApprove={opts.toggleAutoApprove}
 						onSetCompactionMode={opts.setCompactionMode}
+						onSetRunCommandsTimeoutMs={opts.setRunCommandsTimeoutMs}
 					/>
 				),
 			});
